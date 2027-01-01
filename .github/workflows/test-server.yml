@@ -9,14 +9,26 @@ on:
       - "server/**"
       - ".github/workflows/test-server.yml"
   pull_request:
-    branches: ["main"]
     paths:
       - "server/**"
       - ".github/workflows/test-server.yml"
+  workflow_dispatch:
+    inputs:
+      expected-core-version:
+        description: "Independent exact canonical core version (blank proves declared baseline only)"
+        required: false
+        type: string
+      expected-core-revision:
+        description: "Independent full canonical core Git revision (requires actual download origin)"
+        required: false
+        type: string
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      GOWORK: "off"
+      GOFLAGS: "-mod=readonly"
     strategy:
       matrix:
         go-version: ["1.26"]
@@ -29,17 +41,32 @@ jobs:
           go-version: ${{ matrix.go-version }}
           cache-dependency-path: server/go.sum
 
-      - name: Install dependencies
+      - name: Test core linkage verifier
+        run: python3 -B -m unittest discover -s server/scripts -p 'test_verify_core_linkage.py' -v
+
+      - name: Verify canonical server core linkage
+        env:
+          EXPECTED_CORE_VERSION: ${{ inputs.expected-core-version }}
+          EXPECTED_CORE_REVISION: ${{ inputs.expected-core-revision }}
         run: |
-          cd server
-          go mod tidy
-          go mod download
+          args=()
+          if [[ -n "$EXPECTED_CORE_VERSION" ]]; then
+            args+=(--expected-version "$EXPECTED_CORE_VERSION")
+          fi
+          if [[ -n "$EXPECTED_CORE_REVISION" ]]; then
+            args+=(--expected-revision "$EXPECTED_CORE_REVISION")
+          fi
+          python3 -B server/scripts/verify_core_linkage.py "${args[@]}"
 
       - name: Run tests
         run: |
           cd server
-          go test -v -race -coverprofile=coverage.out ./...
+          go test -mod=readonly -v -race -coverprofile=coverage.out ./...
           go tool cover -func=coverage.out
+
+      - name: Check original server manifests
+        if: always()
+        run: git diff --exit-code -- server/go.mod server/go.sum
 
       - name: Upload coverage
         uses: actions/upload-artifact@v4
