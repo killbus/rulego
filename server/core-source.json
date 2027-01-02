@@ -1,0 +1,8 @@
+{
+  "module": "github.com/killbus/rulego",
+  "version": "v0.0.0-20261231092201-a2aba1bc9e17",
+  "repository": "https://github.com/killbus/rulego",
+  "revision": "a2aba1bc9e179a250a335394a590ff1c7acec48b",
+  "sum": "h1:qNHmWxPQfMmGM14VWFfvInCTq9I4eHkMzkOxw1fngQE=",
+  "goModSum": "h1:C+5ohZtTIBNB4l1UY3aVLX+OKAXOHbryRn0I3+no8cs="
+}

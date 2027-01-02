@@ -15,11 +15,11 @@ on:
   workflow_dispatch:
     inputs:
       expected-core-version:
-        description: "Independent exact canonical core version (blank proves declared baseline only)"
+        description: "Optional additional expectation for the original canonical core version"
         required: false
         type: string
       expected-core-revision:
-        description: "Independent full canonical core Git revision (requires actual download origin)"
+        description: "Optional additional full revision expectation (must match core-source.json)"
         required: false
         type: string
 
@@ -44,12 +44,12 @@ jobs:
       - name: Test core linkage verifier
         run: python3 -B -m unittest discover -s server/scripts -p 'test_verify_core_linkage.py' -v
 
-      - name: Verify canonical server core linkage
+      - name: Verify server core source linkage
         env:
           EXPECTED_CORE_VERSION: ${{ inputs.expected-core-version }}
           EXPECTED_CORE_REVISION: ${{ inputs.expected-core-revision }}
         run: |
-          args=()
+          args=(--expected-source server/core-source.json)
           if [[ -n "$EXPECTED_CORE_VERSION" ]]; then
             args+=(--expected-version "$EXPECTED_CORE_VERSION")
           fi

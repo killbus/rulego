@@ -99,6 +99,32 @@ class CoreLinkageTests(unittest.TestCase):
     def verify(self, **expected):
         return linkage.verify_core_linkage(self.server, **expected)
 
+    def configure_fork(self):
+        self.source = {
+            "module": "github.com/fixture/rulego",
+            "version": "v0.0.0-20260101000000-111111111111",
+            "repository": "https://github.com/fixture/rulego",
+            "revision": self.revision,
+            "sum": "h1:" + base64.b64encode(hashlib.sha256(b"fork zip").digest()).decode(),
+            "goModSum": "h1:" + base64.b64encode(hashlib.sha256(b"fork mod").digest()).decode(),
+        }
+        self.manifest["Replace"] = [{
+            "Old": {"Path": linkage.CORE_MODULE},
+            "New": {"Path": self.source["module"], "Version": self.source["version"]},
+        }]
+        self.download.update({
+            "Path": self.source["module"], "Version": self.source["version"],
+            "Sum": self.source["sum"], "GoModSum": self.source["goModSum"],
+            "Origin": {"VCS": "git", "URL": self.source["repository"],
+                       "Hash": self.source["revision"]},
+        })
+        self.graph[1] = {
+            "Path": linkage.CORE_MODULE, "Version": self.version,
+            "Replace": {key: self.download[key] for key in ("Path", "Version", "Sum", "GoModSum")},
+        }
+        self.source_path = self.server / "core-source.json"
+        self.source_path.write_text(json.dumps(self.source), encoding="utf-8")
+
     def test_declared_baseline_has_real_download_sums_and_no_new_revision_claim(self):
         with patch.dict(os.environ, {"GOWORK": "/unwanted/go.work", "GOFLAGS": "-mod=mod"}):
             receipt = self.verify()
@@ -317,6 +343,223 @@ class CoreLinkageTests(unittest.TestCase):
         receipt = json.loads(output.getvalue())
         self.assertEqual(receipt["status"], "failed")
         self.assertIn("Origin", receipt["error"])
+
+    def test_fork_success_proves_original_and_effective_identity_separately(self):
+        self.configure_fork()
+        with patch.dict(os.environ, {"GOWORK": "/unwanted/go.work", "GOFLAGS": "-mod=mod"}):
+            receipt = self.verify(expected_source=self.source, expected_version=self.version)
+        self.assertEqual(receipt["scope"], "expected_fork_source")
+        self.assertEqual(receipt["module"], linkage.CORE_MODULE)
+        self.assertEqual(receipt["declared_version"], self.version)
+        self.assertEqual(receipt["selected_version"], self.version)
+        self.assertEqual(receipt["effective_module"], self.source["module"])
+        self.assertEqual(receipt["effective_version"], self.source["version"])
+        self.assertEqual(receipt["sum"], self.source["sum"])
+        self.assertEqual(receipt["go_mod_sum"], self.source["goModSum"])
+        self.assertEqual(receipt["origin"]["Hash"], self.source["revision"])
+        self.assertEqual(receipt["expected_source"], self.source)
+        self.assertEqual(len(receipt["replacements"]), 1)
+        self.assertEqual(self.commands[2], ["go", "mod", "download", "-json",
+                                           self.source["module"] + "@" + self.source["version"]])
+        self.assertIn("ABI", receipt["limitation"])
+
+    def test_fork_mode_requires_explicit_source_and_original_version_still_matters(self):
+        self.configure_fork()
+        with self.assertRaisesRegex(linkage.LinkageError, "manifest must have no replacements"):
+            self.verify()
+        with self.assertRaisesRegex(linkage.LinkageError, "Declared core.*differs from expected"):
+            self.verify(expected_source=self.source, expected_version=self.source["version"])
+        self.graph[1]["Version"] = "v1.1.0"
+        with self.assertRaisesRegex(linkage.LinkageError, "Selected core.*differs from declared"):
+            self.verify(expected_source=self.source)
+
+    def test_fork_expected_revision_cannot_override_the_source_record(self):
+        self.configure_fork()
+        with self.assertRaisesRegex(linkage.LinkageError, "revision differs from expected source"):
+            self.verify(expected_source=self.source, expected_revision="2" * 40)
+        self.mock_go.assert_not_called()
+        self.assertEqual(self.verify(expected_source=self.source, expected_revision=self.revision)["scope"],
+                         "expected_fork_source")
+
+    def test_expected_source_closed_schema_and_field_types_fail_before_go(self):
+        self.configure_fork()
+        for field in self.source:
+            incomplete = {key: value for key, value in self.source.items() if key != field}
+            for source in (incomplete, {**self.source, field: None},
+                           {**self.source, field: ""}, {**self.source, field: 123}):
+                with self.subTest(source=source), self.assertRaises(linkage.LinkageError):
+                    self.verify(expected_source=source)
+        for source in ({**self.source, "extra": "unexpected"}, {}, [], "fork"):
+            with self.subTest(source=source), self.assertRaises(linkage.LinkageError):
+                self.verify(expected_source=source)
+        self.mock_go.assert_not_called()
+
+    def test_expected_source_identity_syntax_and_pseudo_revision_must_be_valid(self):
+        self.configure_fork()
+        for field, value in (
+                ("module", "../../rulego"), ("module", linkage.CORE_MODULE),
+                ("module", "github.com/fixture/rulego/subdir"),
+                ("repository", "http://github.com/fixture/rulego"),
+                ("repository", self.source["repository"] + ".git"),
+                ("repository", "https://github.com/another/rulego"),
+                ("version", "latest"), ("version", "v01.0.0"),
+                ("version", "v0.0.0-20260101000000-222222222222"),
+                ("revision", "111111111111"), ("revision", "A" * 40),
+                ("sum", "h1:"), ("goModSum", "h1:" + "A" * 42 + "B=")):
+            with self.subTest(field=field, value=value), self.assertRaises(linkage.LinkageError):
+                self.verify(expected_source={**self.source, field: value})
+        self.mock_go.assert_not_called()
+
+    def test_fork_manifest_must_have_only_exact_unversioned_remote_core_mapping(self):
+        self.configure_fork()
+        valid = copy.deepcopy(self.manifest["Replace"][0])
+        for replacements in (
+                None, [], {}, [None], [valid, valid],
+                [{**valid, "Old": {"Path": linkage.CORE_MODULE, "Version": self.version}}],
+                [{**valid, "Old": {"Path": "example.com/other"}}],
+                [{**valid, "Old": []}], [{**valid, "New": None}],
+                [{**valid, "New": {"Path": "../../rulego"}}],
+                [{**valid, "New": {"Path": self.source["module"], "Version": "v1.0.0"}}]):
+            with self.subTest(replacements=replacements):
+                self.manifest["Replace"] = replacements
+                self.commands.clear()
+                with self.assertRaisesRegex(linkage.LinkageError, "replacement"):
+                    self.verify(expected_source=self.source)
+                self.assertEqual(len(self.commands), 2)
+
+    def test_fork_cannot_be_declared_or_selected_as_a_second_core_module(self):
+        self.configure_fork()
+        fork = {"Path": self.source["module"], "Version": self.source["version"]}
+        self.manifest["Require"].append(fork)
+        with self.assertRaisesRegex(linkage.LinkageError, "second direct core"):
+            self.verify(expected_source=self.source)
+        self.manifest["Require"].pop()
+        self.graph.append(fork)
+        with self.assertRaisesRegex(linkage.LinkageError, "second fork core"):
+            self.verify(expected_source=self.source)
+
+    def test_fork_download_identity_and_checksums_must_match_independent_record(self):
+        self.configure_fork()
+        original = copy.deepcopy(self.download)
+        for field, value in (
+                ("Path", linkage.CORE_MODULE), ("Version", self.version),
+                ("Sum", self.original_checksum()), ("GoModSum", self.original_checksum()),
+                ("Sum", None), ("GoModSum", None), ("Replace", {"Path": "../core"}),
+                ("GoMod", "missing-source.mod"), ("Error", "unknown revision")):
+            with self.subTest(field=field, value=value), self.assertRaises(linkage.LinkageError):
+                self.download = {**original, field: value}
+                self.verify(expected_source=self.source)
+
+    @staticmethod
+    def original_checksum():
+        return "h1:" + base64.b64encode(hashlib.sha256(b"unapproved bytes").digest()).decode()
+
+    def test_fork_download_must_keep_canonical_source_module_directive(self):
+        self.configure_fork()
+        self.downloaded_module = self.source["module"]
+        with self.assertRaisesRegex(linkage.LinkageError, "Downloaded source manifest"):
+            self.verify(expected_source=self.source)
+
+    def test_fork_origin_is_mandatory_even_without_optional_revision_input(self):
+        self.configure_fork()
+        valid = self.download["Origin"]
+        for origin in (None, {}, [], "git", {**valid, "VCS": "hg"},
+                       {**valid, "URL": linkage.CANONICAL_ORIGIN},
+                       {**valid, "URL": valid["URL"] + ".git"},
+                       {**valid, "Hash": "2" * 40}, {**valid, "Hash": self.revision[:12]}):
+            with self.subTest(origin=origin), self.assertRaises(linkage.LinkageError):
+                self.download["Origin"] = origin
+                self.verify(expected_source=self.source)
+
+    def test_selected_fork_replacement_requires_exact_identity_and_effective_sums(self):
+        self.configure_fork()
+        valid = copy.deepcopy(self.graph[1]["Replace"])
+        for replacement in (
+                None, [], {}, {**valid, "Path": "../core"},
+                {**valid, "Version": self.version}, {**valid, "Sum": self.original_checksum()},
+                {**valid, "Sum": None}, {**valid, "GoModSum": None},
+                {**valid, "GoModSum": self.original_checksum()},
+                {**valid, "Main": True}, {**valid, "Main": 0},
+                {**valid, "Error": "failed"}, {**valid, "Replace": {"Path": "../other"}}):
+            with self.subTest(replacement=replacement), self.assertRaises(linkage.LinkageError):
+                self.graph[1]["Replace"] = replacement
+                self.verify(expected_source=self.source)
+
+    def test_fork_graph_rejects_other_replacements_and_workspace_main(self):
+        self.configure_fork()
+        for extra in (
+                {"Path": "example.com/other", "Replace": {"Path": "../other"}},
+                {"Path": "example.com/other", "Replace": {"Path": "github.com/fixture/other", "Version": "v1.0.0"}},
+                {"Path": "example.com/other", "Replace": {}},
+                {"Path": "example.com/other", "Main": True}):
+            with self.subTest(extra=extra):
+                self.graph.append(extra)
+                try:
+                    with self.assertRaises(linkage.LinkageError):
+                        self.verify(expected_source=self.source)
+                finally:
+                    self.graph.pop()
+        self.graph[1]["Main"] = True
+        with self.assertRaisesRegex(linkage.LinkageError, "only the server"):
+            self.verify(expected_source=self.source)
+
+    def test_fork_isolated_manifest_workspace_and_download_failure_gates_remain(self):
+        self.configure_fork()
+        self.workspace = "/unexpected/go.work"
+        with self.assertRaisesRegex(linkage.LinkageError, "workspace must be off"):
+            self.verify(expected_source=self.source)
+        self.workspace = "off"
+        self.mutate_manifest = True
+        with self.assertRaisesRegex(linkage.LinkageError, "modified the isolated server manifest"):
+            self.verify(expected_source=self.source)
+        self.mutate_manifest = False
+        self.fail_command = ["mod", "download"]
+        with self.assertRaisesRegex(linkage.LinkageError, "stub resolution failure"):
+            self.verify(expected_source=self.source)
+
+    def test_fork_original_manifest_and_sums_mutation_is_detected(self):
+        self.configure_fork()
+        for name in self.originals:
+            for fail in (False, True):
+                with self.subTest(name=name, fail=fail):
+                    self.fail_command = ["mod", "download"] if fail else None
+
+                    def mutate_original(command, *, fixture_name=name, **options):
+                        if command[1:3] == ["mod", "download"]:
+                            (self.server / fixture_name).write_bytes(b"concurrent original change\n")
+                        return self.stub_go(command, **options)
+
+                    try:
+                        with (patch.object(linkage.subprocess, "run", side_effect=mutate_original),
+                              self.assertRaisesRegex(linkage.LinkageError, "Original server/.*changed")):
+                            self.verify(expected_source=self.source)
+                    finally:
+                        (self.server / name).write_bytes(self.originals[name])
+
+    def test_cli_explicit_source_record_enforces_fork_mode(self):
+        self.configure_fork()
+        output = io.StringIO()
+        with patch.object(linkage.sys, "stdout", output):
+            self.assertEqual(linkage.main(["--server-dir", str(self.server),
+                                           "--expected-source", str(self.source_path)]), 0)
+        self.assertEqual(json.loads(output.getvalue())["scope"], "expected_fork_source")
+
+    def test_source_record_loading_rejects_duplicate_missing_unknown_or_malformed_json(self):
+        self.configure_fork()
+        for text in (
+                "{", "null", "[]", "{}",
+                json.dumps({**self.source, "unexpected": True}),
+                json.dumps(self.source)[:-1] + ', "module": "github.com/fixture/rulego"}'):
+            with self.subTest(text=text):
+                self.source_path.write_text(text, encoding="utf-8")
+                output = io.StringIO()
+                with patch.object(linkage.sys, "stderr", output):
+                    self.assertEqual(linkage.main(["--server-dir", str(self.server),
+                                                   "--expected-source", str(self.source_path)]), 1)
+                self.assertEqual(json.loads(output.getvalue())["status"], "failed")
+        with self.assertRaisesRegex(linkage.LinkageError, "Cannot read expected source JSON"):
+            linkage.load_expected_source(self.source_path.parent / "missing.json")
+        self.mock_go.assert_not_called()
 
 
 if __name__ == "__main__":
