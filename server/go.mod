@@ -299,6 +299,9 @@ require (
 	sigs.k8s.io/yaml v1.4.0 // indirect
 )
 
+// Source identity is independently verified against core-source.json in server CI.
+replace github.com/rulego/rulego => github.com/killbus/rulego v0.0.0-20261231092201-a2aba1bc9e17
+
 // 本地开发时使用组件包的本地版本
 
 // replace github.com/rulego/rulego => ../../rulego
