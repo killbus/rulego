@@ -24,6 +24,9 @@ env:
 
 jobs:
   build:
+    # This publisher owns upstream images and the private editor; fork source tags
+    # are consumed by the host distributor (rulego-server-docker).
+    if: github.repository == 'rulego/rulego'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
